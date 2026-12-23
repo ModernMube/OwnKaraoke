@@ -380,8 +380,6 @@ namespace AvaloniaKaraoke.Views
         /// <returns>A task representing the asynchronous operation.</returns>
         private async Task LoadSongLyrics(string songName)
         {
-            KaraokeLyrics = new ObservableCollection<TimedTextElement>();
-
             List<TimedTextElement> lyrics;
 
             if (songName == "Hallelujah - Leonard Cohen")
@@ -401,10 +399,7 @@ namespace AvaloniaKaraoke.Views
                 lyrics = await GetDefaultLyrics();
             }
 
-            foreach (var lyric in lyrics)
-            {
-                KaraokeLyrics.Add(lyric);
-            }
+            KaraokeLyrics = new ObservableCollection<TimedTextElement>(lyrics);
 
             _songChords = _chordsFor(songName);
             _applyChords();
