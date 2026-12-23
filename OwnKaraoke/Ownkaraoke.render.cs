@@ -1,6 +1,8 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Media.Immutable;
+using Avalonia.Media.TextFormatting;
 using System;
 
 namespace OwnKaraoke
@@ -10,211 +12,149 @@ namespace OwnKaraoke
         #region Rendering
 
         /// <summary>
-        /// Renders the karaoke display.
+        /// Length of the HighlightBrush → AlreadySungBrush transition, in real time.
         /// </summary>
-        /// <param name="context">The drawing context.</param>
-        public override void Render(DrawingContext context)
-        {
-            base.Render(context);
+        private const double BRUSH_TRANSITION_MS = 400.0;
 
-            if (_itemsSourceInternal.Count == 0 || _displayLines.Count == 0)
+        /// <summary>
+        /// Moves the highlight of a line to the given song time. Repaints it only if that
+        /// makes a visible difference.
+        /// </summary>
+        /// <returns>True if it will look different in the next frame.</returns>
+        private bool _updateLine(KaraokeLine line, double time, int current)
+        {
+            if (line.Count == 0) return false;
+
+            var _sung = Math.Clamp(current - line.First, 0, line.Count);
+            var _edge = line.X[_sung];
+            var _sweeping = false;
+
+            if (current >= line.First && _sung < line.Count && time >= _startOf(current))
+            {
+                var _length = _sweepMs(current);
+                var _ratio = _length > 0 ? Math.Min(1.0, (time - _startOf(current)) / _length) : 1.0;
+
+                _edge += (line.X[_sung + 1] - _edge) * _ratio;
+                _sweeping = _ratio < 1.0;
+            }
+
+            var _fading = _sung > 0 && !_sameBrush(HighlightBrush, AlreadySungBrush) && _fadeOf(line, _sung - 1, time) < 1.0;
+            var _step = Math.Abs(_edge - line.Edge);
+
+            if (_sung != line.Sung || _fading || line.Fading || (_sweeping ? _step >= 0.25 : _step > 0))
+            {
+                line.Sung = _sung;
+                line.Edge = _edge;
+                line.Time = time;
+                line.Fading = _fading;
+                line.InvalidateVisual();
+            }
+
+            return _sweeping || _fading;
+        }
+
+        /// <summary>
+        /// How far a finished syllable is on its way to the sung colour, 0-1. Starts when the
+        /// next element does.
+        /// </summary>
+        private double _fadeOf(KaraokeLine line, int syllable, double time) =>
+            Math.Clamp((time - _startOf(line.First + syllable + 1)) / _tempo / BRUSH_TRANSITION_MS, 0.0, 1.0);
+
+        /// <summary>
+        /// Chords, then the text in up to three colours. Each part is clipped to its own
+        /// stretch, so the unsung colour never shines through around the highlighted letters.
+        /// </summary>
+        internal void RenderLine(DrawingContext context, KaraokeLine line)
+        {
+            foreach (var _chord in line.Chords) context.DrawText(_chord.Text, new Point(_chord.X, 0));
+
+            var _normal = Foreground ?? Brushes.White;
+            var _highlight = HighlightBrush ?? _normal;
+            var _done = AlreadySungBrush ?? _normal;
+
+            _drawPart(context, line, line.Edge, line.Width, _normal);
+
+            if (_sameBrush(_highlight, _done))
+            {
+                _drawPart(context, line, 0, line.Edge, _highlight);
                 return;
+            }
 
-            foreach (var line in _displayLines)
-                RenderLine(context, line);
+            var _first = line.Sung;
+            while (_first > 0 && _fadeOf(line, _first - 1, line.Time) < 1.0) _first--;
+
+            _drawPart(context, line, 0, line.X[_first], _done);
+            for (var i = _first; i < line.Sung; i++) _drawFading(context, line, i, _highlight, _done);
+            _drawPart(context, line, line.X[line.Sung], line.Edge, _highlight);
         }
 
-        /// <summary>
-        /// Renders a single line of karaoke text.
-        /// </summary>
-        /// <param name="context">The drawing context.</param>
-        /// <param name="line">The line to render.</param>
-        private void RenderLine(DrawingContext context, KaraokeLine line)
+        private void _drawFading(DrawingContext context, KaraokeLine line, int syllable, IBrush from, IBrush to)
         {
-            if (line.Syllables.Count == 0)
+            var _t = _fadeOf(line, syllable, line.Time);
+
+            if (from is ISolidColorBrush _a && to is ISolidColorBrush _b)
+            {
+                _drawPart(context, line, line.X[syllable], line.X[syllable + 1], _mix(_a, _b, _t));
                 return;
-
-            var lineX = CalculateLineX(line.LineWidth);
-            var textY = line.CurrentY + line.ChordRowHeight;
-
-            if (line.Opacity < 1.0)
-            {
-                using var _ = context.PushOpacity(line.Opacity);
-                RenderChords(context, line, lineX);
-                foreach (var syllable in line.Syllables)
-                    RenderSyllable(context, syllable, lineX, textY);
             }
-            else
-            {
-                RenderChords(context, line, lineX);
-                foreach (var syllable in line.Syllables)
-                    RenderSyllable(context, syllable, lineX, textY);
-            }
+
+            _drawPart(context, line, line.X[syllable], line.X[syllable + 1], to);
+            using (context.PushOpacity(1.0 - _t))
+                _drawPart(context, line, line.X[syllable], line.X[syllable + 1], from);
         }
 
         /// <summary>
-        /// The chord row above the line. Everything was measured at line build time, so
-        /// this is nothing but DrawText calls.
+        /// The text between two x positions. Open towards the ends of the line, slanted
+        /// letters may lean out there.
         /// </summary>
-        private void RenderChords(DrawingContext context, KaraokeLine line, double lineX)
+        private void _drawPart(DrawingContext context, KaraokeLine line, double from, double to, IBrush brush)
         {
-            for (var i = 0; i < line.Chords.Count; i++)
-            {
-                var chord = line.Chords[i];
-                context.DrawText(chord.Text, new Point(lineX + chord.X, line.CurrentY));
-            }
-        }
+            if (to <= from) return;
 
-        /// <summary>
-        /// Calculates the X position for a line based on text alignment.
-        /// </summary>
-        /// <param name="lineWidth">The width of the line.</param>
-        /// <returns>The X position for the line.</returns>
-        private double CalculateLineX(double lineWidth)
-        {
-            var x = TextAlignment switch
-            {
-                TextAlignment.Center => (Bounds.Width - lineWidth) / 2,
-                TextAlignment.Right => Bounds.Width - lineWidth,
-                _ => 0
-            };
-            return Math.Max(0, x);
-        }
+            var _pad = FontSize;
+            var _left = from <= 0 ? -_pad : from;
+            var _right = to >= line.Width ? line.Width + _pad : to;
 
-        /// <summary>
-        /// Renders a single syllable with appropriate highlighting based on its state.
-        /// </summary>
-        /// <param name="context">The drawing context.</param>
-        /// <param name="syllable">The syllable to render.</param>
-        /// <param name="lineX">The X position of the line.</param>
-        /// <param name="lineY">The Y position of the line.</param>
-        private void RenderSyllable(DrawingContext context, SyllableMetrics syllable, double lineX, double lineY)
-        {
-            if (string.IsNullOrEmpty(syllable.OriginalElement.Text) && syllable.Width == 0)
+            if (from <= 0 && to >= line.Width)
+            {
+                _drawText(context, line, brush);
                 return;
+            }
 
-            var origin = new Point(lineX + syllable.XOffsetInLine, lineY);
-
-            if (syllable.GlobalIndex < _currentGlobalSyllableIndex)
-            {
-                if (syllable.GlobalIndex == _currentGlobalSyllableIndex - 1 && _syllableTransitionEffectiveTimeMs >= 0)
-                {
-                    var t = Math.Clamp(
-                        (GetEffectiveDisplayTimeMs() - _syllableTransitionEffectiveTimeMs) / BRUSH_TRANSITION_DURATION_MS,
-                        0.0, 1.0);
-                    if (t < 1.0)
-                    {
-                        RenderTransitioningSyllable(context, syllable, origin, t);
-                        return;
-                    }
-                }
-                RenderAlreadySungSyllable(context, syllable, origin);
-            }
-            else if (syllable.GlobalIndex == _currentGlobalSyllableIndex)
-            {
-                RenderCurrentSyllable(context, syllable, origin);
-            }
-            else
-            {
-                RenderFutureSyllable(context, syllable, origin);
-            }
+            using (context.PushClip(new Rect(_left, -_pad, _right - _left, line.Bounds.Height + 2 * _pad)))
+                _drawText(context, line, brush);
         }
 
         /// <summary>
-        /// Renders the most recently completed syllable with a smooth color transition
-        /// from HighlightBrush to AlreadySungBrush.
+        /// Draws the shaped glyphs straight away, this way one layout serves every colour.
         /// </summary>
-        private void RenderTransitioningSyllable(DrawingContext context, SyllableMetrics syllable, Point origin, double t)
+        private void _drawText(DrawingContext context, KaraokeLine line, IBrush brush)
         {
-            var alreadySungText = GetOrCreateFormattedText(syllable.OriginalElement.Text,
-                AlreadySungBrush ?? Foreground ?? Brushes.White);
-            context.DrawText(alreadySungText, origin);
+            var _textLine = line.Text!.TextLines[0];
+            var _x = _textLine.Start;
 
-            if (HighlightBrush != null)
+            foreach (var _run in _textLine.TextRuns)
             {
-                var highlightText = GetOrCreateFormattedText(syllable.OriginalElement.Text, HighlightBrush);
-                using var _ = context.PushOpacity(1.0 - t);
-                context.DrawText(highlightText, origin);
+                if (_run is not ShapedTextRun _shaped) continue;
+
+                using (context.PushTransform(Matrix.CreateTranslation(_x, _chordRowHeight + _textLine.Baseline - _shaped.Baseline)))
+                    context.DrawGlyphRun(brush, _shaped.GlyphRun);
+
+                _x += _shaped.Size.Width;
             }
         }
 
-        /// <summary>
-        /// Renders a syllable that has already been sung.
-        /// </summary>
-        /// <param name="context">The drawing context.</param>
-        /// <param name="syllable">The syllable to render.</param>
-        /// <param name="origin">The origin point for rendering.</param>
-        private void RenderAlreadySungSyllable(DrawingContext context, SyllableMetrics syllable, Point origin)
+        private static bool _sameBrush(IBrush? a, IBrush? b) =>
+            ReferenceEquals(a, b) || (a is ISolidColorBrush _a && b is ISolidColorBrush _b && _a.Color == _b.Color && _a.Opacity == _b.Opacity);
+
+        private static ImmutableSolidColorBrush _mix(ISolidColorBrush from, ISolidColorBrush to, double t)
         {
-            var text = GetOrCreateFormattedText(syllable.OriginalElement.Text,
-                AlreadySungBrush ?? Foreground ?? Brushes.White);
-            context.DrawText(text, origin);
-        }
+            byte _lerp(byte a, byte b) => (byte)Math.Round(a + (b - a) * t);
 
-        /// <summary>
-        /// Renders the currently highlighted syllable with progressive highlighting.
-        /// </summary>
-        /// <param name="context">The drawing context.</param>
-        /// <param name="syllable">The syllable to render.</param>
-        /// <param name="origin">The origin point for rendering.</param>
-        private void RenderCurrentSyllable(DrawingContext context, SyllableMetrics syllable, Point origin)
-        {
-            var normalText = GetOrCreateFormattedText(syllable.OriginalElement.Text, Foreground ?? Brushes.White);
-            context.DrawText(normalText, origin);
-
-            var highlightRatio = CalculateHighlightRatio(syllable);
-            var highlightWidth = syllable.Width * highlightRatio;
-
-            if (highlightWidth > 0 && HighlightBrush != null)
-            {
-                var highlightText = GetOrCreateFormattedText(syllable.OriginalElement.Text, HighlightBrush);
-                using var _ = context.PushClip(new Rect(origin.X, origin.Y, highlightWidth, syllable.Height));
-                context.DrawText(highlightText, origin);
-            }
-        }
-
-        /// <summary>
-        /// Renders a syllable that will be sung in the future.
-        /// </summary>
-        /// <param name="context">The drawing context.</param>
-        /// <param name="syllable">The syllable to render.</param>
-        /// <param name="origin">The origin point for rendering.</param>
-        private void RenderFutureSyllable(DrawingContext context, SyllableMetrics syllable, Point origin)
-        {
-            var text = GetOrCreateFormattedText(syllable.OriginalElement.Text, Foreground ?? Brushes.White);
-            context.DrawText(text, origin);
-        }
-
-        /// <summary>
-        /// Calculates the highlight ratio for the current syllable based on timing with tempo support.
-        /// </summary>
-        /// <param name="syllable">The syllable to calculate the ratio for.</param>
-        /// <returns>A value between 0.0 and 1.0 representing the highlight progress.</returns>
-        private double CalculateHighlightRatio(SyllableMetrics syllable)
-        {
-            var currentElement = syllable.OriginalElement;
-            var effectiveTimeMs = GetEffectiveDisplayTimeMs();
-            var tempoAdjustedStartTime = ApplyTempoToTime(currentElement.StartTimeMs);
-
-            if (effectiveTimeMs < tempoAdjustedStartTime)
-                return 0.0;
-
-            if (syllable.GlobalIndex == _currentGlobalSyllableIndex)
-            {
-                var originalDuration = CalculateSyllableDuration(syllable.GlobalIndex);
-                var tempoAdjustedDuration = ApplyTempoToTime(originalDuration);
-                var timeIntoSyllable = effectiveTimeMs - tempoAdjustedStartTime;
-
-                if (tempoAdjustedDuration <= 0)
-                    return 1.0;
-
-                return Math.Clamp(timeIntoSyllable / tempoAdjustedDuration, 0.0, 1.0);
-            }
-
-            if (syllable.GlobalIndex < _currentGlobalSyllableIndex)
-                return 1.0;
-
-            return 0.0;
+            Color _f = from.Color, _t = to.Color;
+            return new ImmutableSolidColorBrush(
+                Color.FromArgb(_lerp(_f.A, _t.A), _lerp(_f.R, _t.R), _lerp(_f.G, _t.G), _lerp(_f.B, _t.B)),
+                from.Opacity + (to.Opacity - from.Opacity) * t);
         }
 
         #endregion

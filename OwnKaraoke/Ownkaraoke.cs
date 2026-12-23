@@ -1,378 +1,131 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Rendering;
+using Avalonia.Threading;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace OwnKaraoke
 {
     /// <summary>
-    /// A custom Avalonia control that displays karaoke text with timed highlighting and smooth scrolling animations.
+    /// Karaoke text display: timed syllable highlighting with smooth line scrolling.
+    /// Everything on screen is worked out from the current song time, so a jump never
+    /// has anything to catch up with.
     /// </summary>
-    public partial class OwnKaraokeDisplay : Control
+    public partial class OwnKaraokeDisplay : Control, ICustomHitTest
     {
-        #region Constants
-
         /// <summary>
-        /// Factor used to calculate the width of space characters relative to font size.
+        /// Text of the element that forces a new line.
         /// </summary>
-        private const double FIXED_SPACE_WIDTH_FACTOR = 0.3;
-
-        /// <summary>
-        /// Speed of line position animation in pixels per millisecond.
-        /// </summary>
-        private const double LINE_ANIMATION_SPEED = 0.15;
-
-        /// <summary>
-        /// Speed of opacity animation in opacity units per millisecond.
-        /// </summary>
-        private const double OPACITY_ANIMATION_SPEED = 0.00076;
-
-        /// <summary>
-        /// Duration of the HighlightBrush → AlreadySungBrush color transition in milliseconds.
-        /// </summary>
-        private const double BRUSH_TRANSITION_DURATION_MS = 400.0;
-
-        #endregion
+        internal const string LINE_BREAK = "._.";
 
         #region Private Fields
 
-        /// <summary>
-        /// Internal collection of timed text elements.
-        /// </summary>
-        private readonly List<TimedTextElement> _itemsSourceInternal = new();
+        private readonly List<TimedTextElement> _itemsSourceInternal = new List<TimedTextElement>();
 
         /// <summary>
-        /// Collection of display lines currently being rendered.
+        /// Lines on screen, top to bottom. The ones scrolling out sit at the front.
         /// </summary>
-        private readonly List<KaraokeLine> _displayLines = new();
-
-        /// <summary>
-        /// Cache for FormattedText objects to improve performance.
-        /// </summary>
-        private readonly Dictionary<FormattedTextKey, FormattedText> _formattedTextCache = new();
-
-        /// <summary>
-        /// Reusable StringBuilder for building line text.
-        /// </summary>
-        private readonly System.Text.StringBuilder _stringBuilder = new();
-
-        /// <summary>
-        /// Reusable buffer to avoid ToList() allocation when rebuilding lines.
-        /// </summary>
-        private readonly List<KaraokeLine> _existingLinesBuffer = new();
-
-        /// <summary>
-        /// Cached tempo multiplier – updated only when Tempo changes.
-        /// </summary>
-        private double _tempoMultiplier = 1.0;
-
-        /// <summary>
-        /// Subscription to the animation timer.
-        /// </summary>
-        private IDisposable? _animationSubscription;
-
-        /// <summary>
-        /// Timestamp of the last animation frame.
-        /// </summary>
-        private TimeSpan _lastFrameTime;
-
-        /// <summary>
-        /// Index of the currently highlighted syllable in the global sequence.
-        /// </summary>
-        private int _currentGlobalSyllableIndex;
-
-        /// <summary>
-        /// Total elapsed time in milliseconds since animation started.
-        /// </summary>
-        private double _timeElapsedInCurrentSyllableMs;
-
-        /// <summary>
-        /// Index of the first syllable used for line building after scrolling.
-        /// </summary>
-        private int _firstSyllableIndexForLineBuilding;
-
-        /// <summary>
-        /// Flag indicating whether line animations are currently running.
-        /// </summary>
-        private bool _isAnimatingLines;
-
-        /// <summary>
-        /// Cached typeface to avoid repeated creation.
-        /// </summary>
-        private Typeface? _cachedTypeface = null;
-
-        /// <summary>
-        /// Last font family used for typeface caching.
-        /// </summary>
-        private FontFamily? _lastFontFamily;
-
-        /// <summary>
-        /// Last font style used for typeface caching.
-        /// </summary>
-        private FontStyle _lastFontStyle;
-
-        /// <summary>
-        /// Last font weight used for typeface caching.
-        /// </summary>
-        private FontWeight _lastFontWeight;
+        private readonly List<KaraokeLine> _displayLines = new List<KaraokeLine>();
 
         /// <summary>
         /// Gets a value indicating whether this control is attached to the visual tree.
         /// </summary>
         protected bool IsAttachedToVisualTree { get; private set; }
 
-        /// <summary>
-        /// The original elapsed time in milliseconds (without tempo adjustment).
-        /// </summary>
-        private double _originalElapsedTimeMs;
-
-        /// <summary>
-        /// The last seek position in milliseconds.
-        /// </summary>
-        private double _lastSeekPositionMs;
-
-        /// <summary>
-        /// The original time elapsed since the last seek operation.
-        /// </summary>
-        private double _timeSinceLastSeekMs;
-
-        /// <summary>
-        /// Indicates whether a seek operation is currently in progress.        
-        /// private bool _isSeeking;
-        /// </summary>
-
-        /// <summary>
-        /// The current position in milliseconds provided by an external source.
-        /// Only used when <see cref="UseExternalPosition"/> is true.
-        /// </summary>
-        private double _externalPositionMs;
-
-        /// <summary>
-        /// The effective display time (ms) when the last syllable transitioned to "already sung".
-        /// -1 means no active transition.
-        /// </summary>
-        private double _syllableTransitionEffectiveTimeMs = -1.0;
-
-        private double _position;
-        private double _originalPosition;
-
         #endregion
-
-        #region Constructor and Initialization
 
         /// <summary>
         /// Initializes a new instance of the <see cref="OwnKaraokeDisplay"/> class.
         /// </summary>
         public OwnKaraokeDisplay()
         {
-            SubscribeToPropertyChanges();
+            _frameHandler = _onFrame;
+            _wakeTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(WATCHDOG_MS) };
+            _wakeTimer.Tick += _onWake;
         }
 
-        /// <summary>
-        /// Subscribes to property changes to handle updates appropriately.
-        /// </summary>
-        private void SubscribeToPropertyChanges()
-        {
-            this.GetObservable(ItemsSourceProperty).Subscribe(HandleItemsSourceChanged);
-            this.GetObservable(ChordSourceProperty).Subscribe(HandleChordSourceChanged);
-            this.GetObservable(ChordBrushProperty).Subscribe(_ => HandleChordStyleChanged());
-            this.GetObservable(ChordFontScaleProperty).Subscribe(_ => HandleChordStyleChanged());
-            this.GetObservable(KeepChordRowSpacingProperty).Subscribe(_ => { if (IsAttachedToVisualTree) BuildLines(); });
-
-            // Properties that require line rebuilding
-            this.GetObservable(VisibleLinesCountProperty).Subscribe(_ => HandleVisualPropertyChanged());
-            this.GetObservable(FontSizeProperty).Subscribe(_ => HandleVisualPropertyChanged());
-            this.GetObservable(FontFamilyProperty).Subscribe(_ => HandleVisualPropertyChanged());
-            this.GetObservable(FontWeightProperty).Subscribe(_ => HandleVisualPropertyChanged());
-            this.GetObservable(FontStyleProperty).Subscribe(_ => HandleVisualPropertyChanged());
-            this.GetObservable(BoundsProperty).Subscribe(_ => HandleVisualPropertyChanged());
-
-            // Properties that only require visual refresh
-            this.GetObservable(HighlightBrushProperty).Subscribe(_ => InvalidateVisual());
-            this.GetObservable(AlreadySungBrushProperty).Subscribe(_ => InvalidateVisual());
-            this.GetObservable(ForegroundProperty).Subscribe(_ => InvalidateVisual());
-            this.GetObservable(TextAlignmentProperty).Subscribe(_ => InvalidateVisual());
-
-            this.GetObservable(TempoProperty).Subscribe(HandleTempoChanged);
-            this.GetObservable(LyricOffsetProperty).Subscribe(_ => InvalidateVisual());
-        }
-
-        #endregion
-
-        #region Timing and Duration Calculation
+        #region Property changes
 
         /// <summary>
-        /// Calculates the duration for highlighting a specific syllable.
+        /// Sorts out how much work a property change really needs: new text, new lines or
+        /// just a repaint.
         /// </summary>
-        /// <param name="syllableIndex">The index of the syllable.</param>
-        /// <returns>The duration in milliseconds for highlighting the syllable.</returns>
-        private double CalculateSyllableDuration(int syllableIndex)
+        protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
         {
-            if (syllableIndex >= _itemsSourceInternal.Count - 1)
-                return 1000;
+            base.OnPropertyChanged(change);
+            var p = change.Property;
 
-            var currentElement = _itemsSourceInternal[syllableIndex];
-            var nextIndex = syllableIndex + 1;
-            var nextElement = _itemsSourceInternal[nextIndex];
-
-            // If this is a line break marker, its duration is the gap until the next real syllable
-            if (currentElement.Text == "._.")
+            if (p == ItemsSourceProperty)
             {
-                if (nextIndex >= _itemsSourceInternal.Count)
-                    return 500;
-                return Math.Max(0, nextElement.StartTimeMs - currentElement.StartTimeMs);
+                _itemsSourceChanged();
             }
-
-            // If the immediately next element is a line break marker, end the highlight at the marker's time
-            // (which holds the next line's start time, not the next line's first word time)
-            if (nextElement.Text == "._.")
+            else if (p == FontSizeProperty || p == FontFamilyProperty || p == FontWeightProperty || p == FontStyleProperty)
             {
-                var timeDifference = nextElement.StartTimeMs - currentElement.StartTimeMs;
-                return Math.Max(0, Math.Min(timeDifference, 2000));
+                _textSizes.Clear();
+                _sizesDirty = true;
+                _rebuildLines();
             }
-
-            var diff = nextElement.StartTimeMs - currentElement.StartTimeMs;
-            return Math.Min(diff * 0.75, 1000);
-        }
-
-        #endregion
-
-        #region Event Handlers
-
-        /// <summary>
-        /// Handles changes in the Tempo property during playback.
-        /// IMPROVED version: Properly resynchronizes the animation.
-        /// </summary>
-        /// <param name="newTempo">The new tempo value.</param>
-        private void HandleTempoChanged(double newTempo)
-        {
-            UpdateTempoMultiplierCache();
-            UpdateDurationForTempo();
-
-            // If playback is in progress, we need to resynchronize the timing
-            if (Status == KaraokeStatus.Playing && _itemsSourceInternal.Count > 0)
+            else if (p == ChordSourceProperty)
             {
-                // FIX: Recalculate the tempo-modified position from the current original time
-                var currentOriginalPosition = _originalElapsedTimeMs;
-                var newTempoAdjustedPosition = ApplyTempoToTime(currentOriginalPosition);
-
-                // Update the Position property
-                Position = newTempoAdjustedPosition;
-
-                // CRITICAL FIX: Recalculate the _timeElapsedInCurrentSyllableMs value
-                // This is what actually drives the animation
-                _timeElapsedInCurrentSyllableMs = newTempoAdjustedPosition;
-
-                // Check if we're in the correct syllable with the new tempo
-                ValidateAndAdjustCurrentSyllable();
+                _chordSourceChanged();
+            }
+            else if (p == ChordBrushProperty || p == ChordFontScaleProperty || p == KeepChordRowSpacingProperty || p == VisibleLinesCountProperty)
+            {
+                _rebuildLines();
+            }
+            else if (p == ForegroundProperty || p == HighlightBrushProperty || p == AlreadySungBrushProperty)
+            {
+                foreach (var _line in _displayLines) _line.InvalidateVisual();
+            }
+            else if (p == TextAlignmentProperty)
+            {
+                _placeLines();
+            }
+            else if (p == TempoProperty)
+            {
+                _tempoChanged();
+            }
+            else if (p == LyricOffsetProperty)
+            {
+                _requestFrame();
+            }
+            else if (p == UseExternalPositionProperty)
+            {
+                _setClock(_songTime());
+                _external = UseExternalPosition;
+                _forgetReports(_contentMs);
+                _requestFrame();
             }
         }
 
-        /// <summary>
-        /// Checks and sets the correct current syllable based on the new tempo.
-        /// IMPROVED version: Properly handles syllable transitions.
-        /// </summary>
-        private void ValidateAndAdjustCurrentSyllable()
+        private void _itemsSourceChanged()
         {
-            if (_itemsSourceInternal.Count == 0)
-                return;
-
-            var currentOriginalTime = _originalElapsedTimeMs;
-            var newCorrectSyllableIndex = FindSyllableAtPosition(currentOriginalTime);
-
-            // If the syllable index has changed, update it
-            if (newCorrectSyllableIndex != _currentGlobalSyllableIndex)
-            {
-                _currentGlobalSyllableIndex = newCorrectSyllableIndex;
-
-                // FIX: Recalculate the time elapsed in the syllable based on the new tempo
-                if (_currentGlobalSyllableIndex < _itemsSourceInternal.Count)
-                {
-                    var currentSyllable = _itemsSourceInternal[_currentGlobalSyllableIndex];
-                    var tempoAdjustedStartTime = ApplyTempoToTime(currentSyllable.StartTimeMs);
-                    var tempoAdjustedCurrentTime = ApplyTempoToTime(currentOriginalTime);
-
-                    // CRITICAL: Set _timeElapsedInCurrentSyllableMs based on the new tempo
-                    _timeElapsedInCurrentSyllableMs = tempoAdjustedCurrentTime;
-                }
-
-                // Check if scrolling is needed
-                if (_displayLines.Count > 0)
-                {
-                    CheckForLineScroll();
-                }
-            }
-            else
-            {
-                // Same syllable, but recalculate the elapsed time within it based on the new tempo
-                if (_currentGlobalSyllableIndex < _itemsSourceInternal.Count)
-                {
-                    var tempoAdjustedCurrentTime = ApplyTempoToTime(currentOriginalTime);
-
-                    // CRITICAL: This value needs to be updated when tempo changes
-                    _timeElapsedInCurrentSyllableMs = tempoAdjustedCurrentTime;
-                }
-            }
+            _textSizes.Clear();
+            _loadItems();
+            _setClock(0);
+            _forgetReports(0);
+            if (_itemsSourceInternal.Count == 0) Status = KaraokeStatus.Idle;
         }
 
         /// <summary>
-        /// Handles changes to the ItemsSource property.
+        /// Takes a copy of the source. The same lyrics again cost nothing, so restarting a
+        /// song doesn't measure it twice.
         /// </summary>
-        /// <param name="newValue">The new ItemsSource value.</param>
-        private void HandleItemsSourceChanged(IEnumerable<TimedTextElement>? newValue)
+        private void _loadItems()
         {
+            var _source = ItemsSource ?? Enumerable.Empty<TimedTextElement>();
+            if (_itemsSourceInternal.SequenceEqual(_source)) return;
+
             _itemsSourceInternal.Clear();
-            if (newValue != null)
-                _itemsSourceInternal.AddRange(newValue);
+            _itemsSourceInternal.AddRange(_source);
 
-            CalculateDuration();
-            ClearFormattedTextCache();
-
-            if (_itemsSourceInternal.Count == 0)
-            {
-                Status = KaraokeStatus.Idle;
-                OriginalPosition = 0;
-                Position = 0;
-            }
-
-            ResetAndBuildLines();
-        }
-
-        /// <summary>
-        /// Handles changes to visual properties that require rebuilding lines.
-        /// </summary>
-        private void HandleVisualPropertyChanged()
-        {
-            _cachedTypeface = null;
-            ClearFormattedTextCache();
-
-            if (IsAttachedToVisualTree)
-                BuildLines();
-        }
-
-        /// <summary>
-        /// Resets animation state and rebuilds all lines.
-        /// </summary>
-        private void ResetAndBuildLines()
-        {
-            StopAnimation();
-            _currentGlobalSyllableIndex = 0;
-            _timeElapsedInCurrentSyllableMs = 0;
-            _firstSyllableIndexForLineBuilding = 0;
-            _isAnimatingLines = false;
-            _originalElapsedTimeMs = 0;
-            _lastSeekPositionMs = 0;
-            _timeSinceLastSeekMs = 0;
-            _externalPositionMs = 0;
-            _syllableTransitionEffectiveTimeMs = -1.0;
-
-            BuildLines();
-
-            if (_itemsSourceInternal.Count > 0 && Status == KaraokeStatus.Playing)
-            {
-                StartAnimation();
-            }
+            _calculateDuration();
+            _sizesDirty = true;
+            _dropLines();
+            _rebuildLines();
         }
 
         #endregion
@@ -380,77 +133,29 @@ namespace OwnKaraoke
         #region Visual Tree Lifecycle
 
         /// <summary>
-        /// Called when the control is attached to the visual tree.
+        /// Picks the song up where the clock stands now, not from the beginning.
         /// </summary>
-        /// <param name="e">The attachment event arguments.</param>
         protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
         {
             base.OnAttachedToVisualTree(e);
             IsAttachedToVisualTree = true;
-            UpdateTempoMultiplierCache();
 
-            _itemsSourceInternal.Clear();
-            if (ItemsSource != null)
-                _itemsSourceInternal.AddRange(ItemsSource);
-
-            ResetAndBuildLines();
+            _loadItems();
+            _rebuildLines();
+            if (Status == KaraokeStatus.Playing) _wakeTimer.Start();
         }
 
         /// <summary>
-        /// Called when the control is detached from the visual tree.
+        /// Stops drawing and lets go of the text.
         /// </summary>
-        /// <param name="e">The detachment event arguments.</param>
         protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
         {
             base.OnDetachedFromVisualTree(e);
             IsAttachedToVisualTree = false;
-            StopAnimation();
-            ClearFormattedTextCache();
+
+            _wakeTimer.Stop();
+            _dropLines();
         }
-
-        #endregion
-
-        #region Tempo Calculations
-
-        /// <summary>
-        /// Calculates the tempo multiplier from the Tempo property.
-        /// </summary>
-        /// <returns>The tempo multiplier (1.0 = normal speed, 1.1 = 10% faster, 0.9 = 10% slower)</returns>
-        private double GetTempoMultiplier() => _tempoMultiplier;
-
-        private void UpdateTempoMultiplierCache() =>
-            _tempoMultiplier = Math.Max(0.1, 1.0 + Tempo);
-
-        /// <summary>
-        /// Applies tempo scaling to a time value.
-        /// </summary>
-        /// <param name="originalTimeMs">The original time in milliseconds.</param>
-        /// <returns>The tempo-adjusted time in milliseconds.</returns>
-        private double ApplyTempoToTime(double originalTimeMs)
-        {
-            var multiplier = GetTempoMultiplier();
-            return originalTimeMs / multiplier;
-        }
-
-        /// <summary>
-        /// Applies tempo scaling to elapsed time during animation.
-        /// </summary>
-        /// <param name="elapsedMs">The elapsed time in milliseconds.</param>
-        /// <returns>The tempo-adjusted elapsed time.</returns>
-        private double ApplyTempoToElapsedTime(double elapsedMs)
-        {
-            var multiplier = GetTempoMultiplier();
-            return elapsedMs * multiplier;
-        }
-
-        /// <summary>
-        /// Returns the effective display time including the LyricOffset.
-        /// Use this for all syllable highlight comparisons instead of _timeElapsedInCurrentSyllableMs directly.
-        /// </summary>
-        private double GetEffectiveDisplayTimeMs() =>
-            // _timeElapsedInCurrentSyllableMs is in display/real-time units.
-            // LyricOffset is also in real-time ms, so add it directly (no tempo conversion needed).
-            _timeElapsedInCurrentSyllableMs + LyricOffset;
 
         #endregion
     }

@@ -13,7 +13,6 @@
 	  <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 	  <LangVersion>11</LangVersion>
 	  <NoWarn>IDE0090</NoWarn>
-	  <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 	  <PackageId>OwnKaraokeSharp</PackageId>
 	  <PackageLicenseFile>LICENSE</PackageLicenseFile>
 	  <PackageProjectUrl>https://github.com/ModernMube/OwnKaraoke</PackageProjectUrl>
@@ -28,14 +27,12 @@
 	  <IncludeSymbols>true</IncludeSymbols>
 	  <SymbolPackageFormat>snupkg</SymbolPackageFormat>
 	  <Version>1.1.2</Version>
-	  <Authors>ModernMube</Authors>
 	  <Company>Modernbit</Company>
 	  <PlatformTarget>AnyCPU</PlatformTarget>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.0.4" />
-    <PackageReference Include="System.Reactive" Version="6.1.0" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
   </ItemGroup>
 
 	<ItemGroup>

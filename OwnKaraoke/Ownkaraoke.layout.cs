@@ -1,5 +1,6 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
+using System;
 
 namespace OwnKaraoke
 {
@@ -8,28 +9,30 @@ namespace OwnKaraoke
         #region Layout
 
         /// <summary>
-        /// Measures the desired size of the karaoke display.
+        /// Room for the visible lines. Stays the same through the whole song, scrolling never
+        /// causes a layout pass.
         /// </summary>
-        /// <param name="availableSize">The available size.</param>
-        /// <returns>The desired size.</returns>
         protected override Size MeasureOverride(Size availableSize)
         {
-            double calculatedHeight = 0;
-            double calculatedWidth  = 0;
-            foreach (var line in _displayLines)
+            _updateChordRowHeight();
+            var _size = _wrap(availableSize.Width, null);
+
+            return new Size(Math.Min(_size.Width, availableSize.Width), _size.Height);
+        }
+
+        /// <summary>
+        /// The final width is known here, so this is where the lines get made.
+        /// </summary>
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            if (_rebuildNeeded || _wrapWidth != finalSize.Width)
             {
-                calculatedHeight += line.LineHeight;
-                if (line.LineWidth > calculatedWidth)
-                    calculatedWidth = line.LineWidth;
+                _layoutLines(finalSize.Width);
+                _updateDisplay(0);
+                _requestFrame();
             }
 
-            if (calculatedHeight == 0 && VisibleLinesCount > 0 && _itemsSourceInternal.Count > 0)
-            {
-                calculatedHeight = VisibleLinesCount * (FontSize * 1.2);
-                calculatedWidth  = 0;
-            }
-
-            return new Size(calculatedWidth, calculatedHeight);
+            return finalSize;
         }
 
         #endregion

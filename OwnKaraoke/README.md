@@ -12,7 +12,7 @@ A high-performance, cross-platform karaoke text display control for Avalonia UI 
 - **Real-time tempo control** - Adjust playback speed from -200% to +200% during playback
 - **Multi-line display** - Configurable number of visible lines with automatic line wrapping
 - **Flexible styling** - Full control over fonts, colors, and text alignment
-- **Performance optimized** - Advanced caching for FormattedText objects and typefaces
+- **Performance optimized** - Only the line being sung is repainted, and nothing at all while the picture stands still
 - **Cross-platform** - Built on Avalonia UI for Windows, macOS, and Linux support
 - **LRC file support** - Built-in parser for standard LRC lyric files with word-level timing
 
@@ -124,7 +124,8 @@ The control supports real-time tempo adjustment during playback without stopping
   - `0.5` = 50% faster (150% speed)
   - `-0.3` = 30% slower (70% speed)
   - `1.0` = 100% faster (200% speed)
-  - `-1.0` = 100% slower (50% speed)
+  - `-0.5` = 50% slower (50% speed)
+- The speed never drops below 10%, so everything from `-0.9` down plays at 10% speed
 
 ### Programmatic Tempo Control
 
@@ -289,32 +290,27 @@ karaokeControl.Seek(30000); // Seek to 30 seconds
 
 - **`OwnKaraokeDisplay`** - Main control class with rendering and animation logic
 - **`TimedTextElement`** - Record representing a single timed text element
-- **`KaraokeLine`** - Internal class representing a display line with syllables
-- **`SyllableMetrics`** - Internal class containing syllable positioning and formatting
+- **`KaraokeLine`** - Internal visual drawing one line of the display
 - **`KaraokeStatus`** - Enum for playback status (Idle, Playing, Paused, Finished)
 - **`OwnKaraokeLyric`** - Static parser class for LRC files
-- **`TimerDisposable`** - Helper class for timer disposal
 
 ### Key Features
 
-#### Advanced Scrolling Logic
-The control implements intelligent scrolling with multiple conditions:
-- Automatic scrolling when the first line is fully processed
-- Smart handling of short lines (< 4 syllables)
-- 1/3 rule for normal lines - scrolls when highlight reaches 1/3 into the second line
-- Optimized seek positioning to ensure target syllables are visible
+#### Scrolling Logic
+- The line being sung is always the top line; the next lines wait below it
+- The line breaks of the whole song are worked out once, so a line starts at the same word whether it was reached by playing or by seeking
+- Lines break between words; inside a word only when the word doesn't fit in a line on its own
+- `Seek()` and other large or backward jumps throw the current lines away and start clean at the new position in the next frame. Any number of seeks between two frames costs one rebuild, so dragging a slider stays smooth
 
 #### Performance Optimizations
-- **FormattedText caching** - Reduces text rendering overhead
-- **Typeface caching** - Avoids repeated typeface creation
-- **Intelligent cache management** - Automatic cleanup when cache grows too large
-- **Efficient string building** - Reusable StringBuilder for line construction
+- **One visual per line** - The highlight repaints a single line, not the whole control
+- **One text layout per line** - Shared by all three colours, released as soon as the line leaves the screen
+- **Frames only when needed** - The control sleeps until the next syllable when nothing moves, and draws nothing while paused or hidden
+- **Cheap resizing** - Syllables are measured once per font; a new width only means adding up numbers
 
 #### Real-time Tempo Processing
-- **Thread-safe tempo changes** - Can be modified during playback
-- **Dual timing system** - Tracks both original and tempo-adjusted time
-- **Smooth transitions** - No interruption when tempo changes
-- **Performance optimized** - Minimal CPU impact for tempo calculations
+- **Single song clock** - Kept in original time, the tempo only changes how fast it runs
+- **Smooth transitions** - The highlight doesn't jump when the tempo changes
 
 ## Advanced Usage
 
@@ -323,10 +319,18 @@ The control implements intelligent scrolling with multiple conditions:
 You can modify animation speeds by changing these constants in the source code:
 
 ```csharp
-// In OwnKaraoke.cs
-private const double LINE_ANIMATION_SPEED = 0.15;      // pixels per millisecond
-private const double OPACITY_ANIMATION_SPEED = 0.00076; // opacity per millisecond
-private const double FIXED_SPACE_WIDTH_FACTOR = 0.3;   // space width relative to font size
+// In Ownkaraoke.animation.cs
+private const double FRAME_MS = 16.0;             // time between frames, 33.0 = 30 fps with about half the load
+
+// In Ownkaraoke.control.cs
+private const double MAX_SWEEP_MS = 2000.0;       // longest highlight of a single syllable
+
+// In Ownkaraoke.scrolling.cs
+private const double SCROLL_SPEED = 0.012;        // higher scrolls quicker
+private const double FADE_IN_MS = 500.0;          // new line at the bottom
+
+// In Ownkaraoke.render.cs
+private const double BRUSH_TRANSITION_MS = 400.0; // HighlightBrush to AlreadySungBrush
 ```
 
 ### Event Handling Example
@@ -339,19 +343,20 @@ public partial class MainWindow : Window
         InitializeComponent();
         
         // Monitor status changes
-        KaraokeControl.GetObservable(OwnKaraokeDisplay.StatusProperty)
-            .Subscribe(status => 
+        KaraokeControl.PropertyChanged += (_, e) =>
+        {
+            if (e.Property != OwnKaraokeDisplay.StatusProperty) return;
+
+            switch (KaraokeControl.Status)
             {
-                switch (status)
-                {
-                    case KaraokeStatus.Playing:
-                        Console.WriteLine("Karaoke started playing");
-                        break;
-                    case KaraokeStatus.Finished:
-                        Console.WriteLine("Karaoke finished");
-                        break;
-                }
-            });
+                case KaraokeStatus.Playing:
+                    Console.WriteLine("Karaoke started playing");
+                    break;
+                case KaraokeStatus.Finished:
+                    Console.WriteLine("Karaoke finished");
+                    break;
+            }
+        };
     }
     
     private void SlowerButton_Click(object sender, RoutedEventArgs e)
@@ -385,12 +390,12 @@ public partial class MainWindow : Window
 
 ### Highlighting Animation
 - Syllables highlight progressively from left to right
-- Highlight timing is calculated as 75% of the time to the next syllable (max 1000ms)
+- The highlight fills the whole time up to the next syllable, so it flows on without stopping. Before a longer break it takes 2 seconds at most, then waits at the end of the word
 - Tempo adjustments apply in real-time to all timing calculations
 
 ### Scrolling Animation
-- Lines scroll smoothly when highlight reaches approximately 1/3 through the second visible line
-- Smooth easing animations for both position and opacity changes
+- Lines scroll up when the next line starts; the finished line fades out on its way
+- The scroll eases in and out, and simply carries on when another line follows quickly
 - Tempo does not affect scrolling animations, only text highlighting timing
 
 ### Line Building
@@ -406,28 +411,26 @@ public partial class MainWindow : Window
 // Tempo multiplier: 1.0 + Tempo value
 double multiplier = 1.0 + Tempo;  // 0.0 = 1.0x, 0.5 = 1.5x, -0.3 = 0.7x
 
-// Applied to timing calculations
-double adjustedTime = originalTime / multiplier;     // Faster tempo = shorter intervals
-double adjustedElapsed = elapsedTime * multiplier;   // Faster tempo = more elapsed time per frame
+// The song clock runs in original time
+double originalPosition = startPosition + elapsedTime * multiplier;
+double position = originalPosition / multiplier;     // what Position returns
 ```
 
 ### Memory Management
-- Automatic disposal of animation timers
-- Intelligent cache cleanup to prevent memory leaks
-- Optimized string building for line construction
-- Thread-safe operations
+- Text layouts exist only for the lines on screen
+- The rest of the song is kept as plain numbers
 
 ### Performance Characteristics
-- 60fps smooth animation using DispatcherTimer
+- About 60 fps while something moves, on 120 Hz screens too
 - Hardware-accelerated rendering through Avalonia
-- Minimal CPU usage for tempo calculations
-- Efficient text measurement and layout algorithms
+- Like every Avalonia control, it has to be used from the UI thread
 
 ## Requirements
 
-- **.NET 8.0** or later
-- **Avalonia 11.3.0** or later
-- **System.Reactive 6.0.1** or later
+- **.NET 10.0** or later
+- **Avalonia 12.2.2** or later
+
+System.Reactive is no longer a dependency. If your own code uses `GetObservable(...).Subscribe(...)` with a lambda, reference the package in your project.
 
 ## Troubleshooting
 

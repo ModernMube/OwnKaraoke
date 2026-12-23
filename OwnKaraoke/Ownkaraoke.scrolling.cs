@@ -1,299 +1,176 @@
-﻿using Avalonia.Controls;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using System;
 
 namespace OwnKaraoke
 {
     public partial class OwnKaraokeDisplay : Control
     {
-        #region Scrolling Logic
+        #region Scrolling
 
         /// <summary>
-        /// Checks if scrolling is necessary to display new lines.
-        /// Improved logic: checks multiple conditions and handles short lines.
+        /// Stiffness of the scroll spring, higher is quicker. A line takes about 0.6 s.
         /// </summary>
-        private void CheckForLineScroll()
+        private const double SCROLL_SPEED = 0.012;
+
+        private const double FADE_IN_MS = 500.0;
+
+        private int _topLine;
+
+        /// <summary>
+        /// Distance the lines still have to travel up, shared by all of them. A new line
+        /// coming in mid-scroll just adds to it, they can't run into each other.
+        /// </summary>
+        private double _scroll;
+        private double _scrollVelocity;
+
+        /// <summary>
+        /// Brings the screen to the current song time.
+        /// </summary>
+        /// <returns>True while something is still moving.</returns>
+        private bool _updateDisplay(double elapsedMs)
         {
-            if (_displayLines.Count < 2)
-                return;
-
-            var shouldScroll = ShouldScrollToNextLine();
-
-            if (shouldScroll)
+            if (_rebuildNeeded || _lines.Count == 0)
             {
-                var secondLine = _displayLines[1];
-                _firstSyllableIndexForLineBuilding = secondLine.FirstSyllableGlobalIndex;
-                ScrollLinesUp();
-                RebuildAllLinesAfterScroll();
+                _cut = false;
+                return false;
             }
+
+            var _time = _displayTime();
+            var _current = _findSyllable(_time);
+            var _top = _lineOf[_current];
+            var _moving = false;
+
+            var _fresh = _displayLines.Count == 0 || _top < _topLine || _top - _topLine >= VisibleLinesCount
+                || (_cut && (_top != _topLine || _scroll > 0));
+            _cut = false;
+
+            if (_fresh)
+            {
+                _showFrom(_top);
+                _placeLines();
+            }
+            else if (_top > _topLine || _scroll > 0 || _displayLines[^1].Opacity < 1.0)
+            {
+                _animateLines(elapsedMs);
+                if (_top > _topLine) _scrollTo(_top);
+                _placeLines();
+                _moving = true;
+            }
+
+            var _live = Status == KaraokeStatus.Playing && !(_external && _holding);
+            foreach (var _line in _displayLines)
+                if (_updateLine(_line, _time, _current) && _live) _moving = true;
+
+            return _moving;
         }
 
         /// <summary>
-        /// Determines if scrolling is necessary.
-        /// Improved logic: takes multiple conditions into account.
+        /// Clean start at a line, whatever was on screen is gone.
         /// </summary>
-        private bool ShouldScrollToNextLine()
+        private void _showFrom(int top)
         {
-            if (_displayLines.Count < 2)
-                return false;
+            _dropLines();
+            _topLine = top;
 
-            var firstLine = _displayLines[0];
-            var secondLine = _displayLines[1];
+            for (var i = top; i < _lines.Count && i < top + VisibleLinesCount; i++) _addLine(i, 1.0);
+        }
 
-            // 1. Check: Is the first line fully processed?
-            if (firstLine.IsFullyProcessed(_currentGlobalSyllableIndex))
-                return true;
+        /// <summary>
+        /// Moves on from what is there now: the new lines come in below, the old ones leave.
+        /// </summary>
+        private void _scrollTo(int top)
+        {
+            for (var i = _topLine; i < top; i++) _scroll += _lines[i].Height;
+            for (var i = _topLine + VisibleLinesCount; i < _lines.Count && i < top + VisibleLinesCount; i++) _addLine(i, 0.0);
 
-            // 2. Check: Is the current syllable in the second line?
-            if (_currentGlobalSyllableIndex >= secondLine.FirstSyllableGlobalIndex &&
-                _currentGlobalSyllableIndex <= secondLine.LastSyllableGlobalIndex)
+            _topLine = top;
+        }
+
+        private void _animateLines(double elapsedMs)
+        {
+            var _pull = _scrollVelocity + SCROLL_SPEED * _scroll;
+            var _decay = Math.Exp(-SCROLL_SPEED * elapsedMs);
+
+            _scroll = (_scroll + _pull * elapsedMs) * _decay;
+            _scrollVelocity = (_scrollVelocity - SCROLL_SPEED * _pull * elapsedMs) * _decay;
+
+            if (_scroll < 0.3)
             {
-                // 3a. Handling short lines: If the second line contains few syllables (< 4)
-                var syllablesInSecondLine = secondLine.Syllables.Count;
-                if (syllablesInSecondLine > 0 && syllablesInSecondLine < 4)
-                {
-                    // For short lines, we scroll at the first syllable
-                    return true;
-                }
-
-                // 3b. Normal lines: 1/3 rule, but minimum 2 syllables
-                if (syllablesInSecondLine >= 4)
-                {
-                    var syllableIndexInLine = -1;
-                    for (int i = 0; i < syllablesInSecondLine; i++)
-                    {
-                        if (secondLine.Syllables[i].GlobalIndex == _currentGlobalSyllableIndex)
-                        {
-                            syllableIndexInLine = i;
-                            break;
-                        }
-                    }
-
-                    if (syllableIndexInLine >= 0)
-                    {
-                        var oneThirdPosition = Math.Max(1, syllablesInSecondLine / 3.0);
-                        return syllableIndexInLine >= oneThirdPosition;
-                    }
-                }
+                _scroll = 0;
+                _scrollVelocity = 0;
             }
 
-            // 4. Check: Is the current syllable after the second line?
-            if (_currentGlobalSyllableIndex > secondLine.LastSyllableGlobalIndex)
-                return true;
+            foreach (var _line in _displayLines)
+                if (_line.Index >= _topLine) _line.Opacity = Math.Min(1.0, _line.Opacity + elapsedMs / FADE_IN_MS);
+        }
+
+        /// <summary>
+        /// Puts every line where it belongs. The ones above the top line fade away as they
+        /// leave.
+        /// </summary>
+        private void _placeLines()
+        {
+            var _y = _scroll;
+            foreach (var _line in _displayLines)
+                if (_line.Index < _topLine) _y -= _line.Bounds.Height;
+
+            for (var i = 0; i < _displayLines.Count; i++)
+            {
+                var _line = _displayLines[i];
+                var _height = _lines[_line.Index].Height;
+                _line.Place(_lineX(_line.Width), _y, _height);
+
+                if (_line.Index < _topLine)
+                {
+                    _line.Opacity = Math.Clamp(1.0 + _y / (_height * 0.6), 0.0, 1.0);
+                    if (_line.Opacity == 0) _removeLine(i--);
+                }
+                _y += _height;
+            }
+        }
+
+        private double _lineX(double lineWidth)
+        {
+            var _free = Math.Max(0, _wrapWidth - lineWidth);
+
+            if (TextAlignment == TextAlignment.Center) return _free / 2;
+            return TextAlignment == TextAlignment.Right ? _free : 0;
+        }
+
+        private void _addLine(int index, double opacity)
+        {
+            var _line = _createLine(index);
+            _line.Opacity = opacity;
+            _line.Place(0, 0, _lines[index].Height);
+
+            _displayLines.Add(_line);
+            VisualChildren.Add(_line);
+        }
+
+        private void _removeLine(int i)
+        {
+            var _line = _displayLines[i];
+            _displayLines.RemoveAt(i);
+            VisualChildren.Remove(_line);
+            _line.Text?.Dispose();
+        }
+
+        private void _dropLines()
+        {
+            while (_displayLines.Count > 0) _removeLine(_displayLines.Count - 1);
+
+            _scroll = 0;
+            _scrollVelocity = 0;
+        }
+
+        bool Avalonia.Rendering.ICustomHitTest.HitTest(Point point)
+        {
+            foreach (var _line in _displayLines)
+                if (_line.Count > 0 && _line.Bounds.Contains(point)) return true;
 
             return false;
-        }
-
-        /// <summary>
-        /// Checks and performs necessary scrolling after seeking.
-        /// New method: ensures that the target syllable is visible.
-        /// </summary>
-        private void CheckScrollingAfterSeek(int targetSyllableIndex)
-        {
-            if (_displayLines.Count == 0 || targetSyllableIndex >= _itemsSourceInternal.Count)
-                return;
-
-            // Find which line contains the target syllable
-            var targetLineIndex = FindLineContainingSyllable(targetSyllableIndex);
-
-            // If the target syllable is not visible or at the end/after the second line
-            if (targetLineIndex == -1 || targetLineIndex >= VisibleLinesCount - 1)
-            {
-                // Reset the line building starting point
-                var optimalStartIndex = CalculateOptimalStartIndex(targetSyllableIndex);
-                _firstSyllableIndexForLineBuilding = optimalStartIndex;
-
-                // Rebuild the lines
-                BuildLines();
-            }
-            else if (targetLineIndex >= 1) // If it's in the second or later line
-            {
-                // Check if we need to scroll based on position in the second line
-                var secondLine = _displayLines[1];
-                if (targetSyllableIndex >= secondLine.FirstSyllableGlobalIndex)
-                {
-                    var syllablesInSecondLine = secondLine.Syllables.Count;
-                    var syllableIndexInLine = -1;
-                    for (int i = 0; i < syllablesInSecondLine; i++)
-                    {
-                        if (secondLine.Syllables[i].GlobalIndex == targetSyllableIndex)
-                        {
-                            syllableIndexInLine = i;
-                            break;
-                        }
-                    }
-
-                    if (syllableIndexInLine >= 0)
-                    {
-                        // For short lines (< 4 syllables) or if too far back in the line
-                        if (syllablesInSecondLine < 4 ||
-                            syllableIndexInLine >= Math.Max(1, syllablesInSecondLine / 3.0))
-                        {
-                            _firstSyllableIndexForLineBuilding = secondLine.FirstSyllableGlobalIndex;
-                            ScrollLinesUp();
-                            RebuildAllLinesAfterScroll();
-                        }
-                    }
-                }
-            }
-        }
-
-        /// <summary>
-        /// Finds which visible line contains a given syllable.
-        /// </summary>
-        /// <param name="syllableIndex">The index of the syllable to find.</param>
-        /// <returns>The line index (from 0), or -1 if not found.</returns>
-        private int FindLineContainingSyllable(int syllableIndex)
-        {
-            for (int i = 0; i < _displayLines.Count; i++)
-            {
-                var line = _displayLines[i];
-                if (syllableIndex >= line.FirstSyllableGlobalIndex &&
-                    syllableIndex <= line.LastSyllableGlobalIndex)
-                {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        /// <summary>
-        /// Calculates the optimal starting index for line building based on a target syllable.
-        /// </summary>
-        /// <param name="targetSyllableIndex">The index of the target syllable.</param>
-        /// <returns>The optimal starting index.</returns>
-        private int CalculateOptimalStartIndex(int targetSyllableIndex)
-        {
-            if (targetSyllableIndex <= 0)
-                return 0;
-
-            var estimatedSyllablesPerLine = EstimateSyllablesPerLine();
-            var totalVisibleSyllables = estimatedSyllablesPerLine * VisibleLinesCount;
-
-            // The target syllable should be in the middle of the first line (not at the end)
-            var targetPositionInFirstLine = estimatedSyllablesPerLine / 3;
-            var optimalStart = Math.Max(0, targetSyllableIndex - targetPositionInFirstLine);
-
-            // Ensure it's not too far from the end
-            var maxStart = Math.Max(0, _itemsSourceInternal.Count - totalVisibleSyllables);
-
-            return Math.Min(optimalStart, maxStart);
-        }
-
-        /// <summary>
-        /// Rebuilds all lines after scrolling.
-        /// </summary>
-        private void RebuildAllLinesAfterScroll()
-        {
-            _existingLinesBuffer.Clear();
-            _existingLinesBuffer.AddRange(_displayLines);
-            var existingLines = _existingLinesBuffer;
-            _displayLines.Clear();
-
-            var availableWidth = Bounds.Width;
-            var actualFixedSpaceWidth = FontSize * FIXED_SPACE_WIDTH_FACTOR;
-            var currentSyllableIdx = _firstSyllableIndexForLineBuilding;
-            var currentY = 0.0;
-
-            for (var lineNum = 0; lineNum < VisibleLinesCount && currentSyllableIdx < _itemsSourceInternal.Count; lineNum++)
-            {
-                var line = BuildSingleLine(ref currentSyllableIdx, availableWidth, actualFixedSpaceWidth, currentY);
-
-                if (line != null)
-                {
-                    if (lineNum < existingLines.Count)
-                    {
-                        line.CurrentY = existingLines[lineNum].CurrentY;
-                        line.Opacity = existingLines[lineNum].Opacity;
-                        line.TargetOpacity = existingLines[lineNum].TargetOpacity;
-                    }
-                    else
-                    {
-                        line.CurrentY = line.TargetY;
-                        line.Opacity = 0.0;
-                        line.TargetOpacity = 1.0;
-                        _isAnimatingLines = true;
-                    }
-
-                    _displayLines.Add(line);
-                    currentY += line.LineHeight;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            InvalidateMeasure();
-            InvalidateVisual();
-        }
-
-        /// <summary>
-        /// Scrolls all lines upward by removing the first line and adjusting positions.
-        /// </summary>
-        private void ScrollLinesUp()
-        {
-            if (_displayLines.Count == 0)
-                return;
-
-            var firstLineHeight = _displayLines[0].LineHeight;
-            _displayLines.RemoveAt(0);
-
-            foreach (var line in _displayLines)
-            {
-                line.TargetY -= firstLineHeight;
-            }
-
-            _isAnimatingLines = true;
-        }
-
-        /// <summary>
-        /// Builds a new line at the bottom of the display.
-        /// </summary>
-        private void BuildNewBottomLine()
-        {
-            if (_displayLines.Count == 0)
-                return;
-
-            var lastLine = _displayLines[^1];
-            var nextSyllableIndex = lastLine.LastSyllableGlobalIndex + 1;
-
-            if (nextSyllableIndex >= _itemsSourceInternal.Count)
-                return;
-
-            var hasMoreContent = false;
-            for (int i = nextSyllableIndex; i < _itemsSourceInternal.Count; i++)
-            {
-                if (!string.IsNullOrEmpty(_itemsSourceInternal[i].Text) && _itemsSourceInternal[i].Text != "._.")
-                {
-                    hasMoreContent = true;
-                    break;
-                }
-            }
-
-            if (!hasMoreContent)
-                return;
-
-            var newTargetY = lastLine.TargetY + lastLine.LineHeight;
-
-            var availableWidth = Bounds.Width;
-            var actualFixedSpaceWidth = FontSize * FIXED_SPACE_WIDTH_FACTOR;
-
-            var tempSyllableIndex = nextSyllableIndex;
-            var newLine = BuildSingleLine(ref tempSyllableIndex, availableWidth, actualFixedSpaceWidth, newTargetY);
-
-            if (newLine != null)
-            {
-                newLine.CurrentY = lastLine.TargetY;
-                newLine.Opacity = 0.0;
-                newLine.TargetOpacity = 1.0;
-
-                _displayLines.Add(newLine);
-                _isAnimatingLines = true;
-
-                if (newLine.Syllables.Count == 0 && tempSyllableIndex < _itemsSourceInternal.Count)
-                {
-                    BuildNewBottomLine();
-                }
-            }
         }
 
         #endregion

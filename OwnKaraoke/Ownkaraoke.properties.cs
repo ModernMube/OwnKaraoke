@@ -329,11 +329,7 @@ namespace OwnKaraoke
         /// <summary>
         /// Gets the current playback position in milliseconds (tempo-adjusted).
         /// </summary>
-        public double Position
-        {
-            get => _position;
-            private set => _position = value;
-        }
+        public double Position => _songTime() / _tempo;
 
         /// <summary>
         /// Gets the total duration of the karaoke content in milliseconds (tempo-adjusted).
@@ -347,11 +343,7 @@ namespace OwnKaraoke
         /// <summary>
         /// Gets the current playback position in original milliseconds (without tempo adjustment).
         /// </summary>
-        public double OriginalPosition
-        {
-            get => _originalPosition;
-            private set => _originalPosition = value;
-        }
+        public double OriginalPosition => _songTime();
 
         /// <summary>
         /// Gets the total duration in original milliseconds (without tempo adjustment).
